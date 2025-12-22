@@ -1,12 +1,17 @@
+import os
 import base64
 import json
-import re
-from typing import List, Dict, Any
+from typing import List
 
-import requests
-from fastapi import FastAPI, File, UploadFile, Form
+from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+
+from openai import OpenAI
+
+# ----------------------------
+# App setup
+# ----------------------------
 
 app = FastAPI()
 
@@ -18,186 +23,122 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-OLLAMA_URL = "http://127.0.0.1:11434"
-
-# Use your working vision model here
-VISION_MODEL = "llama3.2-vision"
-
-# Use a text model for recipes (can also be llama3.2-vision if you want)
-RECIPE_MODEL = "llama3.2"
+client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 
 MAX_IMAGES = 10
 
-VISION_TIMEOUT = 90   # per image
-RECIPE_TIMEOUT = 120   # recipe generation
 
+# ----------------------------
+# Vision: Ingredient extraction
+# ----------------------------
 
-def call_ollama_chat(model: str, messages: List[dict], timeout: int) -> str:
-    payload = {"model": model, "messages": messages, "stream": False}
-    r = requests.post(f"{OLLAMA_URL}/api/chat", json=payload, timeout=timeout)
-    r.raise_for_status()
-    return r.json().get("message", {}).get("content", "")
-
-
-def extract_json_object(text: str) -> Dict[str, Any]:
+def extract_ingredients_with_openai(image_bytes: bytes) -> List[str]:
     """
-    Tries hard to extract a JSON object from model output.
-    Works even if the model wraps it in extra text or markdown.
+    Uses GPT-4o Vision to extract food ingredients from an image.
+    Returns a clean list of ingredient names.
     """
-    if not text:
-        return {}
+    image_b64 = base64.b64encode(image_bytes).decode("utf-8")
 
-    # 1) If it's pure JSON already
+    response = client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "You extract food ingredients from fridge or pantry images. "
+                    "Return ONLY valid JSON in this exact format:\n"
+                    '{ "ingredients": ["eggs", "milk", "strawberries"] }'
+                ),
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "List all visible food ingredients."},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:image/jpeg;base64,{image_b64}"
+                        },
+                    },
+                ],
+            },
+        ],
+        max_tokens=300,
+    )
+
+    text = response.choices[0].message.content.strip()
+
     try:
-        obj = json.loads(text)
-        if isinstance(obj, dict):
-            return obj
+        data = json.loads(text)
+        ingredients = data.get("ingredients", [])
+        if isinstance(ingredients, list):
+            return [str(x).lower().strip() for x in ingredients if str(x).strip()]
     except Exception:
         pass
 
-    # 2) Try to find first {...} JSON object block
-    match = re.search(r"\{.*\}", text, flags=re.DOTALL)
-    if match:
-        candidate = match.group(0)
-        try:
-            obj = json.loads(candidate)
-            if isinstance(obj, dict):
-                return obj
-        except Exception:
-            pass
-
-    return {}
+    return []
 
 
-def extract_ingredients_from_image(img_b64: str) -> List[str]:
-    """
-    Vision model called on ONE image at a time.
-    Returns a cleaned list of ingredients (lowercase, unique).
-    Never crashes.
-    """
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                "You extract food ingredients from fridge/pantry photos.\n"
-                "Return ONLY valid JSON exactly like:\n"
-                '{ "ingredients": ["eggs", "milk", "strawberries"] }'
-            ),
-        },
-        {
-            "role": "user",
-            "content": (
-                "List all visible FOOD ingredients. "
-                "Do NOT include brands, containers, packaging, or non-food items. "
-                "Return ONLY valid JSON."
-            ),
-            "images": [img_b64],
-        },
-    ]
+# ----------------------------
+# Text: Recipe generation
+# ----------------------------
 
-    text = ""
-    try:
-        text = call_ollama_chat(VISION_MODEL, messages, timeout=VISION_TIMEOUT)
-        obj = extract_json_object(text)
-        ingredients = obj.get("ingredients", [])
-        if not isinstance(ingredients, list):
-            ingredients = []
-    except Exception:
-        ingredients = []
-
-    cleaned: List[str] = []
-    for item in ingredients:
-        if isinstance(item, str):
-            val = item.strip().lower()
-            if val and val not in cleaned:
-                cleaned.append(val)
-
-    return cleaned
-
-
-def generate_recipes_json(ingredients: List[str], diet: str, time: str, servings: int) -> Dict[str, Any]:
-    """
-    Calls text model to generate STRICT JSON for 3 recipes.
-    """
+def generate_recipes(ingredients: List[str], diet: str, time: str, servings: int):
     ingredients_text = ", ".join(ingredients)
 
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                "You are a recipe generator. "
-                "You MUST return ONLY valid JSON and nothing else."
-            ),
-        },
-        {
-            "role": "user",
-            "content": (
-                "Create EXACTLY 3 recipes using mainly these ingredients:\n"
-                f"{ingredients_text}\n\n"
-                f"Diet: {diet}\nTime: {time}\nServings: {servings}\n\n"
-                "Return ONLY valid JSON in EXACTLY this format:\n"
-                "{\n"
-                '  "recipes": [\n'
-                "    {\n"
-                '      "title": "string",\n'
-                '      "description": "string",\n'
-                '      "time": "string (e.g. 20 minutes)",\n'
-                '      "calories": 0,\n'
-                '      "servings": 1,\n'
-                '      "ingredients": ["string", "string"],\n'
-                '      "steps": ["string", "string"]\n'
-                "    }\n"
-                "  ]\n"
-                "}\n\n"
-                "Rules:\n"
-                "- recipes array MUST have 3 items\n"
-                "- calories MUST be a number\n"
-                "- ingredients MUST be a list of strings\n"
-                "- steps MUST be a list of strings\n"
-                "- include metric + imperial inside ingredient strings where possible\n"
-            ),
-        },
-    ]
+    response = client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "You are a recipe generator. "
+                    "You MUST return ONLY valid JSON."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    "Create EXACTLY 3 recipes using mainly these ingredients:\n"
+                    f"{ingredients_text}\n\n"
+                    f"Diet: {diet}\n"
+                    f"Time: {time}\n"
+                    f"Servings: {servings}\n\n"
+                    "Return ONLY valid JSON in this format:\n"
+                    "{\n"
+                    '  "recipes": [\n'
+                    "    {\n"
+                    '      "title": "string",\n'
+                    '      "description": "string",\n'
+                    '      "time": "string",\n'
+                    '      "calories": 0,\n'
+                    '      "servings": 1,\n'
+                    '      "ingredients": ["string"],\n'
+                    '      "steps": ["string"]\n'
+                    "    }\n"
+                    "  ]\n"
+                    "}"
+                ),
+            },
+        ],
+        max_tokens=800,
+    )
 
-    text = call_ollama_chat(RECIPE_MODEL, messages, timeout=RECIPE_TIMEOUT)
-    obj = extract_json_object(text)
+    text = response.choices[0].message.content.strip()
 
-    # Validate & force shape
-    recipes = obj.get("recipes", [])
-    if not isinstance(recipes, list):
-        recipes = []
+    try:
+        data = json.loads(text)
+        return data.get("recipes", [])
+    except Exception:
+        return []
 
-    cleaned_recipes = []
-    for r in recipes[:3]:
-        if not isinstance(r, dict):
-            continue
-        cleaned_recipes.append({
-            "title": str(r.get("title", "Untitled Recipe")),
-            "description": str(r.get("description", "")),
-            "time": str(r.get("time", "")),
-            "calories": int(r.get("calories", 0)) if str(r.get("calories", "0")).isdigit() else 0,
-            "servings": int(r.get("servings", servings)) if str(r.get("servings", servings)).isdigit() else servings,
-            "ingredients": r.get("ingredients", []) if isinstance(r.get("ingredients", []), list) else [],
-            "steps": r.get("steps", []) if isinstance(r.get("steps", []), list) else [],
-        })
 
-    # If model returned less than 3, pad safely
-    while len(cleaned_recipes) < 3:
-        cleaned_recipes.append({
-            "title": "Recipe idea",
-            "description": "Could not generate full recipe details. Try again.",
-            "time": time,
-            "calories": 0,
-            "servings": servings,
-            "ingredients": [],
-            "steps": [],
-        })
-
-    return {"recipes": cleaned_recipes}
-
+# ----------------------------
+# API endpoint
+# ----------------------------
 
 @app.post("/generate-recipes/")
-async def generate_recipes(
+async def generate_recipes_endpoint(
     files: List[UploadFile] = File(...),
     diet: str = Form("any"),
     time: str = Form("30 minutes"),
@@ -205,48 +146,42 @@ async def generate_recipes(
 ):
     try:
         if not files:
-            return JSONResponse(status_code=400, content={"error": "No images uploaded."})
+            return JSONResponse(
+                status_code=400,
+                content={"error": "No images uploaded."},
+            )
 
-        if len(files) > MAX_IMAGES:
-            files = files[:MAX_IMAGES]
+        files = files[:MAX_IMAGES]
 
-        all_ingredients: List[str] = []
-        per_image: List[List[str]] = []
+        all_ingredients = []
 
-        # 1) Extract ingredients per image (safe)
-        for f in files:
-            img_bytes = await f.read()
-            img_b64 = base64.b64encode(img_bytes).decode("utf-8")
+        # Extract ingredients per image
+        for file in files:
+            image_bytes = await file.read()
+            ingredients = extract_ingredients_with_openai(image_bytes)
 
-            ing = extract_ingredients_from_image(img_b64)
-            per_image.append(ing)
-            for item in ing:
+            for item in ingredients:
                 if item not in all_ingredients:
                     all_ingredients.append(item)
 
-        # If nothing detected, return useful response
         if not all_ingredients:
             return {
                 "ingredients_detected": [],
-                "per_image_ingredients": per_image,
                 "recipes": [],
                 "image_count": len(files),
-                "message": "No ingredients detected. Try clearer photos or fewer images.",
+                "message": "No ingredients detected. Try clearer images.",
             }
 
-        # 2) Generate structured recipe JSON
-        recipes_obj = generate_recipes_json(all_ingredients, diet, time, servings)
+        recipes = generate_recipes(all_ingredients, diet, time, servings)
 
         return {
             "ingredients_detected": all_ingredients,
-            "per_image_ingredients": per_image,
-            "recipes": recipes_obj["recipes"],
+            "recipes": recipes,
             "image_count": len(files),
         }
 
-    except requests.exceptions.ConnectionError:
-        return JSONResponse(status_code=500, content={"error": "Cannot reach Ollama at 127.0.0.1:11434"})
-    except requests.exceptions.Timeout:
-        return JSONResponse(status_code=500, content={"error": "Ollama request timed out. Try fewer images."})
     except Exception as e:
-        return JSONResponse(status_code=500, content={"error": str(e)})
+        return JSONResponse(
+            status_code=500,
+            content={"error": str(e)},
+        )
